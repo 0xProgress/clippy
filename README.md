@@ -32,7 +32,7 @@ sudo apt install xclip
 git clone https://github.com/0xProgress/clippy.git
 cd clippy
 mkdir -p ~/.local/bin
-cp clippy ~/.local/bin/clippy
+cp clippy.sh ~/.local/bin/clippy
 chmod +x ~/.local/bin/clippy
 ```
 
