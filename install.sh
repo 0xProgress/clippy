@@ -12,6 +12,22 @@ fail() {
     exit 1
 }
 
+usage() {
+    cat <<'EOF'
+Usage: install.sh [--rollback | --uninstall | --help]
+
+Options:
+  --rollback   Restore the previously installed clippy binary
+  --uninstall  Remove clippy (and backup if present)
+  -h, --help   Show this help message
+
+Environment:
+  CLIPPY_INSTALL_DIR  Install directory (default: $HOME/.local/bin)
+  CLIPPY_RAW_BASE     Base raw URL for clippy.sh
+  CLIPPY_SHA256       Optional expected SHA-256 checksum
+EOF
+}
+
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || fail "missing required command '$1'"
 }
@@ -26,6 +42,10 @@ sha256_file() {
     fi
 }
 
+to_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
 rollback() {
     if [ -e "$BACKUP" ]; then
         echo "clippy installer: rolling back to previous clippy binary..." >&2
@@ -33,19 +53,33 @@ rollback() {
     fi
 }
 
-if [ "${1:-}" = "--rollback" ]; then
-    [ -e "$BACKUP" ] || fail "no backup found at $BACKUP"
-    mv -f "$BACKUP" "$DEST"
-    chmod 0755 "$DEST"
-    echo "clippy installer: restored previous version to $DEST"
-    exit 0
+if [ $# -gt 1 ]; then
+    fail "unexpected arguments (try --help)"
 fi
 
-if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$DEST" "$BACKUP"
-    echo "clippy installer: removed $DEST (and backup if present)"
-    exit 0
-fi
+case "${1:-}" in
+    "")
+        ;;
+    --rollback)
+        [ -e "$BACKUP" ] || fail "no backup found at $BACKUP"
+        mv -f "$BACKUP" "$DEST"
+        chmod 0755 "$DEST"
+        echo "clippy installer: restored previous version to $DEST"
+        exit 0
+        ;;
+    --uninstall)
+        rm -f "$DEST" "$BACKUP"
+        echo "clippy installer: removed $DEST (and backup if present)"
+        exit 0
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        fail "unknown option '$1' (try --help)"
+        ;;
+esac
 
 need_cmd curl
 mkdir -p "$INSTALL_DIR"
@@ -63,12 +97,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "clippy installer: downloading clippy.sh..."
-curl -fsSL --retry 2 --connect-timeout 10 "$REPO_RAW_BASE/clippy.sh" -o "$tmp" || fail "download failed"
+curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --connect-timeout 10 \
+    "$REPO_RAW_BASE/clippy.sh" -o "$tmp" || fail "download failed"
 [ -s "$tmp" ] || fail "downloaded file is empty"
 
 if [ -n "$EXPECTED_SHA256" ]; then
+    expected_norm="$(to_lower "$EXPECTED_SHA256")"
     actual_sha="$(sha256_file "$tmp")" || fail "no sha256 tool available to verify CLIPPY_SHA256"
-    [ "$actual_sha" = "$EXPECTED_SHA256" ] || fail "checksum mismatch (expected $EXPECTED_SHA256, got $actual_sha)"
+    actual_norm="$(to_lower "$actual_sha")"
+    [ "$actual_norm" = "$expected_norm" ] || fail "checksum mismatch (expected $expected_norm, got $actual_norm)"
 fi
 
 if command -v bash >/dev/null 2>&1; then
@@ -79,7 +116,7 @@ chmod 0755 "$tmp"
 
 if [ -e "$DEST" ]; then
     had_existing=1
-    cp -p "$DEST" "$BACKUP" || fail "could not back up existing $DEST"
+    cp -p "$DEST" "$BACKUP" 2>/dev/null || cp -f "$DEST" "$BACKUP" || fail "could not back up existing $DEST"
 fi
 
 mv -f "$tmp" "$DEST" || {
@@ -90,3 +127,11 @@ installed_new=1
 rm -f "$BACKUP"
 
 echo "clippy installer: installed to $DEST"
+
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *)
+        echo "clippy installer: note: '$INSTALL_DIR' is not in your PATH." >&2
+        echo "clippy installer: add this to your shell config: export PATH=\"$INSTALL_DIR:\$PATH\"" >&2
+        ;;
+esac

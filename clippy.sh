@@ -87,33 +87,44 @@ list_files() {
     fi
 }
 
-fence_for_content() {
-    local content="$1"
-    local max_run=0 run=0 i ch
-    for (( i=0; i<${#content}; i++ )); do
-        ch="${content:i:1}"
-        if [[ "$ch" == '`' ]]; then
-            run=$((run + 1))
-            if (( run > max_run )); then
-                max_run=$run
-            fi
-        else
-            run=0
-        fi
-    done
+fence_for_file() {
+    local file="$1"
+    if ! grep -q '```' "$file" 2>/dev/null; then
+        printf '```'
+        return
+    fi
+    local max_run
+    max_run="$(awk '
+        {
+            s = $0
+            while (match(s, /`+/)) {
+                if (RLENGTH > max) max = RLENGTH
+                s = substr(s, RSTART + RLENGTH)
+            }
+        }
+        END { print max + 0 }
+    ' "$file")"
     local fence_len=$(( max_run >= 3 ? max_run + 1 : 3 ))
     printf '%*s' "$fence_len" '' | tr ' ' '`'
 }
 
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+anchor_for_rel() {
+    local rel="$1"
+    printf '%s' "$rel" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g'
+}
+
+toc_tmp="$(mktemp)"
+body_tmp="$(mktemp)"
+out_tmp="$(mktemp)"
+cleanup() {
+    rm -f "$toc_tmp" "$body_tmp" "$out_tmp"
+}
+trap cleanup EXIT INT TERM
 
 count=0
 skipped_binary=0
 skipped_empty=0
 skipped_ignored=0
-toc=""
-body=""
 
 if (( include_ignored == 1 && is_git_repo == 1 )); then
     echo "clippy: warning: --include-ignored enabled; ignored files may be included" >&2
@@ -136,28 +147,26 @@ while IFS= read -r -d '' rel; do
         continue
     fi
 
-    content="$(cat "$path")"
-    fence="$(fence_for_content "$content")"
-
+    fence="$(fence_for_file "$path")"
     lang="${rel##*.}"
     [[ "$lang" == "$rel" ]] && lang=""
-    anchor="$(printf '%s' "$rel" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g')"
+    anchor="$(anchor_for_rel "$rel")"
 
-    toc+="- [\`${rel}\`](#${anchor})"$'\n'
-    body+="---"$'\n\n'
-    body+="## <a id=\"${anchor}\"></a>\`${rel}\`"$'\n\n'
-    body+="${fence}${lang}"$'\n'
-    body+="${content}"$'\n'
-    body+="${fence}"$'\n\n'
+    printf -- '- [`%s`](#%s)\n' "$rel" "$anchor" >> "$toc_tmp"
+    {
+        printf -- '---\n\n## <a id="%s"></a>`%s`\n\n%s%s\n' "$anchor" "$rel" "$fence" "$lang"
+        cat "$path"
+        printf '\n%s\n\n' "$fence"
+    } >> "$body_tmp"
+
     count=$((count + 1))
 done < <(list_files)
 
-if (( is_git_repo == 1 && include_ignored == 0 )); then
-    # Count ignored files visible on disk (excluding .git) for an honest summary.
+if (( is_git_repo == 1 && include_ignored == 0 && verbose == 1 )); then
     while IFS= read -r -d '' ignored_rel; do
         [[ "$ignored_rel" == .git/* || "$ignored_rel" == */.git/* ]] && continue
         skipped_ignored=$((skipped_ignored + 1))
-        (( verbose == 1 )) && echo "clippy: skip ignored: $ignored_rel" >&2
+        echo "clippy: skip ignored: $ignored_rel" >&2
     done < <(git -C "$target" ls-files -z --others --ignored --exclude-standard)
 fi
 
@@ -170,21 +179,25 @@ fi
     printf '# %s\n\n' "$(basename "$target")"
     printf '> **%d** file(s) · copied %s · from `%s`\n\n' \
         "$count" "$(date '+%Y-%m-%d %H:%M')" "$target"
-    printf '## Contents\n\n%s\n' "$toc"
-    printf '%s' "$body"
-} > "$tmp"
+    printf '## Contents\n\n'
+    cat "$toc_tmp"
+    printf '\n'
+    cat "$body_tmp"
+} > "$out_tmp"
 
 if (( to_stdout == 1 )); then
-    cat "$tmp"
+    cat "$out_tmp"
 else
-    "${copy_cmd[@]}" < "$tmp"
+    "${copy_cmd[@]}" < "$out_tmp"
 fi
 
 summary="clippy: copied $count file(s) from '$target'"
 if (( to_stdout == 0 )); then
     summary="$summary to clipboard ($backend_name)"
 fi
-if (( skipped_ignored + skipped_binary + skipped_empty > 0 )); then
+if (( verbose == 1 && skipped_ignored + skipped_binary + skipped_empty > 0 )); then
     summary="$summary · skipped: ignored=$skipped_ignored, binary=$skipped_binary, empty=$skipped_empty"
+elif (( skipped_binary + skipped_empty > 0 )); then
+    summary="$summary · skipped: binary=$skipped_binary, empty=$skipped_empty"
 fi
 echo "$summary."
